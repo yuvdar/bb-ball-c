@@ -1,0 +1,7 @@
+pyproject.toml
+scrape_tables.py
+bb_games.egg-info/PKG-INFO
+bb_games.egg-info/SOURCES.txt
+bb_games.egg-info/dependency_links.txt
+bb_games.egg-info/requires.txt
+bb_games.egg-info/top_level.txt
