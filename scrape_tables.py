@@ -431,7 +431,7 @@ def display_tables_pandas(tables: List[pd.DataFrame]):
 # Row highlight rules for HTML tables: (class_name, list of substrings to match in row text, case-insensitive for Latin)
 HTML_ROW_HIGHLIGHTS = [
     ("highlight-yellow", ["mobileye c", "מובילאיי ג"]),
-    ("highlight-pink", ["mobileye b", "mobileye a", "מובילאיי ב", "מובילאיי א"]),
+    ("highlight-pink", ["mobileye b", "mobileye a", "מובילאיי ב", "מובילאיי א", "מובילאיי"]),
     ("highlight-lightblue", ["biet halochem b", "bank leumi", "בית הלוחם ב", "בנק לאומי"]),
 ]
 
@@ -443,6 +443,24 @@ def _row_highlight_class(row_text: str) -> str:
         if any(s.lower() in lower for s in substrings):
             return class_name
     return ""
+
+
+def tables_to_html_fragment(
+    tables: List[pd.DataFrame],
+    titles: Optional[List[str]] = None,
+) -> str:
+    """Return HTML fragment for tables (with optional h2 titles). For use in web app."""
+    if not tables:
+        return ""
+    if titles is None:
+        titles = [""] * len(tables)
+    parts = []
+    for df, title in zip(tables, titles):
+        if title:
+            parts.append(f"<h3>{html_module.escape(title)}</h3>\n")
+        parts.append(_dataframe_to_html_with_highlights(df))
+        parts.append("\n")
+    return "".join(parts)
 
 
 def _dataframe_to_html_with_highlights(df: pd.DataFrame) -> str:
@@ -831,8 +849,24 @@ def reload_failed_leagues(
     return game_schedules, league_tables
 
 
+def _normalize_cell_for_diff_key(val) -> str:
+    """Normalize a cell value for row-key comparison so 0 and 0.0, 20 and 20.0, numpy.int64 match."""
+    if pd.isna(val) or val == "":
+        return ""
+    # Try numeric path first (handles int, float, numpy.int64, numpy.float64, and numeric strings)
+    try:
+        f = float(val)
+        if f == int(f):
+            return str(int(f))
+        return str(f)
+    except (ValueError, TypeError):
+        pass
+    return str(val).strip()
+
+
 def _diff_two_dfs(new_df: pd.DataFrame, old_df: Optional[pd.DataFrame]) -> Tuple[pd.DataFrame, pd.DataFrame]:
-    """Return (rows only in new, rows only in old) using all columns for matching."""
+    """Return (rows only in new, rows only in old) using all columns for matching.
+    Normalizes numeric cells so 0 vs 0.0 and 20 vs 20.0 compare equal."""
     if old_df is None or len(old_df) == 0:
         return (new_df.copy() if new_df is not None else pd.DataFrame(), pd.DataFrame())
     if new_df is None or len(new_df) == 0:
@@ -840,11 +874,22 @@ def _diff_two_dfs(new_df: pd.DataFrame, old_df: Optional[pd.DataFrame]) -> Tuple
     common = [c for c in new_df.columns if c in old_df.columns]
     if not common:
         return (new_df.copy(), old_df.copy())
-    new_keys = new_df[common].fillna("").astype(str).apply(lambda r: tuple(r), axis=1)
-    old_keys = old_df[common].fillna("").astype(str).apply(lambda r: tuple(r), axis=1)
-    added_mask = ~new_keys.isin(old_keys)
-    removed_mask = ~old_keys.isin(new_keys)
+
+    def row_to_key(ser):
+        return tuple(_normalize_cell_for_diff_key(ser[c]) for c in common)
+
+    new_keys = new_df[common].apply(row_to_key, axis=1)
+    old_keys = old_df[common].apply(row_to_key, axis=1)
+    old_keys_set = set(old_keys)
+    new_keys_set = set(new_keys)
+    added_mask = ~new_keys.isin(old_keys_set)
+    removed_mask = ~old_keys.isin(new_keys_set)
     return (new_df[added_mask].copy(), old_df[removed_mask].copy())
+
+
+def _normalize_league_key_for_match(key: str) -> str:
+    """Normalize league key so scraped names (spaces) match CSV-loaded names (underscores)."""
+    return key.replace(" ", "_").replace("׳", "").strip()
 
 
 def compute_table_diffs(
@@ -855,16 +900,24 @@ def compute_table_diffs(
     """
     Compare in-memory tables with saved CSV. Returns (schedule_diffs, league_diffs).
     Each diff is (league_name, added_rows_df, removed_rows_df).
+    Matches leagues by normalized key so "כדורסל דרג ג'" (scraped) matches "כדורסל_דרג_ג'" (from CSV filename).
     """
     saved_schedules, saved_tables, _, _, _ = load_tables_from_csv(output_dir, quiet=True)
+    saved_schedules_by_norm = {_normalize_league_key_for_match(k): (k, v) for k, v in saved_schedules.items()}
+    saved_tables_by_norm = {_normalize_league_key_for_match(k): (k, v) for k, v in saved_tables.items()}
+
     schedule_diffs: List[Tuple[str, pd.DataFrame, pd.DataFrame]] = []
     league_diffs: List[Tuple[str, pd.DataFrame, pd.DataFrame]] = []
     for name, new_df in new_schedules.items():
-        add, rem = _diff_two_dfs(new_df, saved_schedules.get(name))
+        norm = _normalize_league_key_for_match(name)
+        saved_key, saved_df = saved_schedules_by_norm.get(norm, (None, None))
+        add, rem = _diff_two_dfs(new_df, saved_df)
         if len(add) > 0 or len(rem) > 0:
             schedule_diffs.append((name, add, rem))
     for name, new_df in new_league_tables.items():
-        add, rem = _diff_two_dfs(new_df, saved_tables.get(name))
+        norm = _normalize_league_key_for_match(name)
+        saved_key, saved_df = saved_tables_by_norm.get(norm, (None, None))
+        add, rem = _diff_two_dfs(new_df, saved_df)
         if len(add) > 0 or len(rem) > 0:
             league_diffs.append((name, add, rem))
     return schedule_diffs, league_diffs
@@ -1095,19 +1148,23 @@ def main():
     print("Amuta Sport Table Scraper")
     print("=" * 80)
     
-    # Ask user what they want to do
+    # Ask user what they want to do (or take from command line)
     print("\nOptions:")
     print("1. Discover and process all leagues from index page")
     print("2. Process specific league(s) from index page")
     print("3. Process a specific URL")
     print("4. Process the original URL (page_id=1157)")
     print("5. Load tables from saved CSV files")
-    
-    try:
-        choice = input("\nEnter your choice (1-5): ").strip()
-    except EOFError:
-        choice = "1"
-        print("(Using default: discover all leagues)")
+
+    if len(sys.argv) >= 2 and sys.argv[1].strip() in ("1", "2", "3", "4", "5"):
+        choice = sys.argv[1].strip()
+        print(f"\nUsing choice from command line: {choice}")
+    else:
+        try:
+            choice = input("\nEnter your choice (1-5): ").strip()
+        except EOFError:
+            choice = "1"
+            print("(Using default: discover all leagues)")
     
     game_schedules: Dict[str, pd.DataFrame] = {}
     league_tables: Dict[str, pd.DataFrame] = {}

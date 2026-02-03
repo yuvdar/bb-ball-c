@@ -10,6 +10,7 @@ dependencies = [
     "lxml>=4.9.0",
     "html5lib>=1.1",
     "selenium>=4.0.0",
+    "flask>=3.0.0",
 ]
 
 [build-system]
@@ -17,4 +18,4 @@ requires = ["setuptools>=61.0"]
 build-backend = "setuptools.build_meta"
 
 [tool.setuptools]
-py-modules = ["scrape_tables"]
+py-modules = ["scrape_tables", "web_app"]
