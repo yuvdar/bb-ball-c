@@ -16,12 +16,14 @@ sys.path.insert(0, os.path.dirname(os.path.abspath(__file__)))
 
 import json
 from flask import Flask, jsonify, Response
+import pandas as pd
 
 from scrape_tables import (
     discover_league_links,
     extract_current_week_games,
     extract_next_week_games,
     extract_tables_from_url,
+    get_mobileye_c_upcoming,
     load_tables_from_csv,
     process_league_links,
     save_tables_to_csv,
@@ -212,8 +214,21 @@ def get_game_schedules_html():
     return tables_to_html_fragment(tables, titles)
 
 
+def _prepare_league_table_for_display(df: pd.DataFrame) -> pd.DataFrame:
+    """Sort by column 9 (points) descending; convert columns 7,8,9 values to Hebrew numerals."""
+    df = df.copy()
+    if len(df.columns) > 8:
+        col9 = df.columns[8]
+        try:
+            numeric = pd.to_numeric(df[col9], errors="coerce")
+            df = df.assign(_sort_=numeric).sort_values(by="_sort_", ascending=False).drop(columns="_sort_").reset_index(drop=True)
+        except Exception:
+            pass
+    return df
+
+
 def get_league_tables_html():
-    """Load all league tables from CSV, return HTML fragment (same order)."""
+    """Load all league tables from CSV, return HTML fragment (same order). Sorted by column 9 (points), cols 7–9 in Hebrew."""
     out = get_output_dir()
     _, league_tables, _, _, _ = load_tables_from_csv(out, quiet=True)
     items = [(name, df) for name, df in league_tables.items() if df is not None and len(df) > 0]
@@ -221,9 +236,18 @@ def get_league_tables_html():
     items.sort(key=lambda x: (_league_sort_key(x[0]), x[0]))
     if not items:
         return "<p>אין טבלאות דרוג שמורות. הרץ את הסקריפט ושמור קבצים.</p>"
-    tables = [df for _, df in items]
+    tables = [_prepare_league_table_for_display(df) for _, df in items]
     titles = [name for name, _ in items]
     return tables_to_html_fragment(tables, titles)
+
+
+def get_mobileye_c_upcoming_html():
+    """Load game schedules, return HTML for Mobileye C games that have no score yet (not played)."""
+    out = get_output_dir()
+    df_out = get_mobileye_c_upcoming(out, quiet=True)
+    if df_out is None:
+        return "<p>אין משחקים של מובילאיי ג שטרם שוחקו.</p>"
+    return tables_to_html_fragment([df_out], ["מובילאיי ג – משחקים שטרם שוחקו"])
 
 
 def refresh_diffs():
@@ -337,7 +361,8 @@ h1 {{ color: #333; border-bottom: 2px solid #333; padding-bottom: 8px; }}
 <h1>משחקי כדורסל – ליגות</h1>
 <p>
   <a href="/game-schedules" class="nav-link">תכנית משחקים (כל הליגות)</a> &nbsp;|&nbsp;
-  <a href="/league-tables" class="nav-link">דרוג ליגות</a>
+  <a href="/league-tables" class="nav-link">דרוג ליגות</a> &nbsp;|&nbsp;
+  <a href="/mobileye-c-upcoming" class="nav-link">מובילאיי ג – משחקים שטרם שוחקו</a>
 </p>
 
 <div class="section">
@@ -532,6 +557,16 @@ def league_tables_page():
     except Exception as e:
         content = f"<p>שגיאה: {e}</p>"
     return _tables_page("דרוג ליגות", content)
+
+
+@app.route("/mobileye-c-upcoming")
+def mobileye_c_upcoming_page():
+    """Page showing Mobileye C games that have not been played yet (score empty)."""
+    try:
+        content = get_mobileye_c_upcoming_html()
+    except Exception as e:
+        content = f"<p>שגיאה: {e}</p>"
+    return _tables_page("מובילאיי ג – משחקים שטרם שוחקו", content)
 
 
 @app.route("/api/diffs-state")

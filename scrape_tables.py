@@ -5,16 +5,21 @@ Supports extracting tables from individual pages or discovering and processing m
 """
 
 import html as html_module
+import json
 import os
 import tempfile
 import webbrowser
 import pandas as pd
+import requests
 import sys
 import time
 import logging
 import re
 from datetime import datetime, timedelta
 from typing import List, Dict, Tuple, Optional
+from urllib.parse import urljoin
+
+from bs4 import BeautifulSoup
 
 # Suppress Selenium logging
 logging.getLogger('selenium').setLevel(logging.WARNING)
@@ -23,7 +28,7 @@ logging.getLogger('urllib3').setLevel(logging.WARNING)
 from selenium import webdriver
 from selenium.webdriver.chrome.options import Options
 from selenium.webdriver.common.by import By
-from selenium.webdriver.support.ui import WebDriverWait
+from selenium.webdriver.support.ui import WebDriverWait, Select
 from selenium.webdriver.support import expected_conditions as EC
 
 
@@ -148,8 +153,45 @@ def find_next_button(wrapper) -> Optional:
     return None
 
 
+def _try_select_show_all(driver, wrapper, table_idx: int) -> bool:
+    """Try to set the table length dropdown to 'All' so all rows load at once. Returns True if done."""
+    try:
+        # DataTables length select: .dataTables_length select, or select[name$="_length"]
+        length_selects = wrapper.find_elements(By.CSS_SELECTOR, "select.dataTables_length, select[name$='_length'], .dataTables_wrapper select")
+        for sel in length_selects:
+            try:
+                select = Select(sel)
+                for opt in select.options:
+                    val = (opt.get_attribute("value") or "").strip()
+                    text = (opt.text or "").strip().lower()
+                    # -1 or "all" / "הכל" / "הכל"
+                    if val == "-1" or "all" in text or "הכל" in text:
+                        select.select_by_value(val) if val else select.select_by_visible_text(opt.text)
+                        time.sleep(2)
+                        return True
+                # No "All": pick largest numeric value
+                best_val = None
+                best_n = -1
+                for opt in select.options:
+                    val = (opt.get_attribute("value") or "").strip()
+                    if val.isdigit():
+                        n = int(val)
+                        if n > best_n:
+                            best_n = n
+                            best_val = val
+                if best_val:
+                    select.select_by_value(best_val)
+                    time.sleep(2)
+                    return True
+            except Exception:
+                continue
+        return False
+    except Exception:
+        return False
+
+
 def extract_table_from_wrapper(driver, wrapper, table_idx: int, table_name: str) -> Optional[pd.DataFrame]:
-    """Extract a single table from a DataTables wrapper, handling pagination."""
+    """Extract a single table from a DataTables wrapper. Tries 'load all' once, else paginates."""
     all_rows = []
     header = None
     
@@ -164,33 +206,37 @@ def extract_table_from_wrapper(driver, wrapper, table_idx: int, table_name: str)
                 if not header_cells:
                     header_cells = header_row.find_elements(By.TAG_NAME, "td")
                 header = [cell.text.strip() for cell in header_cells]
-        except:
+        except Exception:
             try:
                 first_row = table.find_element(By.TAG_NAME, "tr")
                 header_cells = first_row.find_elements(By.TAG_NAME, "th")
                 if not header_cells:
                     header_cells = first_row.find_elements(By.TAG_NAME, "td")
                 header = [cell.text.strip() for cell in header_cells]
-            except:
+            except Exception:
                 pass
+
+        # Try to select "All" so we get one load instead of page-by-page
+        if _try_select_show_all(driver, wrapper, table_idx):
+            time.sleep(1)
+            wrapper = driver.find_elements(By.CSS_SELECTOR, "div.dataTables_wrapper")[table_idx] if driver.find_elements(By.CSS_SELECTOR, "div.dataTables_wrapper") else wrapper
+            table = wrapper.find_element(By.TAG_NAME, "table")
         
-        # Detect total number of rows from pagination info
-        max_pages = 50  # Default max, will be adjusted
+        # Detect total number of rows from pagination info (for fallback loop)
+        max_pages = 50
         try:
             pagination_info = wrapper.find_elements(By.CSS_SELECTOR, ".dataTables_info, .paginate_info")
             if pagination_info:
                 info_text = pagination_info[0].text
-                # Extract total from "מתוך X רשומות" (out of X records)
                 match = re.search(r'מתוך\s+(\d+)\s+רשומות', info_text)
                 if match:
                     total_rows = int(match.group(1))
-                    rows_per_page = 10  # Default, can be detected from first page
+                    rows_per_page = 10
                     max_pages = (total_rows // rows_per_page) + 1
                     print(f"    {table_name}: detected {total_rows} total rows, will process up to {max_pages} pages")
-        except:
+        except Exception:
             pass
         
-        # Navigate through all pages and collect rows
         page_num = 1
         
         while page_num <= max_pages:
@@ -302,90 +348,243 @@ def extract_table_from_wrapper(driver, wrapper, table_idx: int, table_name: str)
         return None
 
 
-EXTRACT_TABLES_MAX_RETRIES = 3
-EXTRACT_TABLES_RETRY_DELAY_SEC = 2
+# WP Data Tables admin-ajax: fetch all rows in one request per league page
+AMUTA_BASE = "https://amuta-sport.org.il"
+AMUTA_AJAX_URL = "https://amuta-sport.org.il/wp-admin/admin-ajax.php"
+# Known page_id -> [schedule_table_id, standings_table_id]. Add entries as needed per league.
+AMUTA_PAGE_TABLE_IDS: Dict[str, List[int]] = {
+    "1157": [128, 394],  # דרג ב: schedule 128, standings 394
+}
+# Default table IDs when page has WD tables but not in the map (schedule first, then standings)
+DEFAULT_WDTABLE_IDS = [128, 129]
+# Column names for JSON get_wdtable response (numeric indices 0,1,... become these)
+# Schedule: 8 columns from payload (column 3 = יום day, 4 = שעה time, 5 = מקום place; no הערות)
+WDTABLE_SCHEDULE_COLUMNS = ["קבוצה1", "קבוצה2", "תאריך", "יום", "שעה", "מקום", "תוצאה1", "תוצאה2"]
+# Standings/league table: adjust list if your league table has different columns
+WDTABLE_STANDINGS_COLUMNS = ["מקום", "קבוצה", "משחקים", "ניצחונות", "הפסדים", "הפרש", "יתרון", "העפלה", "נקודות"]
+# Payload template for get_wdtable (DataTables-style). Only draw, start, length, wdtNonce are required to change.
+WDTABLE_PAYLOAD_TEMPLATE = (
+    "draw=1&"
+    "columns%5B0%5D%5Bdata%5D=0&columns%5B0%5D%5Bname%5D=%D7%A7%D7%91%D7%95%D7%A6%D7%941&columns%5B0%5D%5Bsearchable%5D=true&columns%5B0%5D%5Borderable%5D=true&columns%5B0%5D%5Bsearch%5D%5Bvalue%5D=&columns%5B0%5D%5Bsearch%5D%5Bregex%5D=false&"
+    "columns%5B1%5D%5Bdata%5D=1&columns%5B1%5D%5Bname%5D=%D7%A7%D7%91%D7%95%D7%A6%D7%942&columns%5B1%5D%5Bsearchable%5D=true&columns%5B1%5D%5Borderable%5D=true&columns%5B1%5D%5Bsearch%5D%5Bvalue%5D=&columns%5B1%5D%5Bsearch%5D%5Bregex%5D=false&"
+    "columns%5B2%5D%5Bdata%5D=2&columns%5B2%5D%5Bname%5D=%D7%AA%D7%90%D7%A8%D7%99%D7%9A&columns%5B2%5D%5Bsearchable%5D=true&columns%5B2%5D%5Borderable%5D=true&columns%5B2%5D%5Bsearch%5D%5Bvalue%5D=&columns%5B2%5D%5Bsearch%5D%5Bregex%5D=false&"
+    "columns%5B3%5D%5Bdata%5D=3&columns%5B3%5D%5Bname%5D=%D7%99%D7%95%D7%9D&columns%5B3%5D%5Bsearchable%5D=true&columns%5B3%5D%5Borderable%5D=true&columns%5B3%5D%5Bsearch%5D%5Bvalue%5D=&columns%5B3%5D%5Bsearch%5D%5Bregex%5D=false&"
+    "columns%5B4%5D%5Bdata%5D=4&columns%5B4%5D%5Bname%5D=%D7%A9%D7%A2%D7%94&columns%5B4%5D%5Bsearchable%5D=true&columns%5B4%5D%5Borderable%5D=true&columns%5B4%5D%5Bsearch%5D%5Bvalue%5D=&columns%5B4%5D%5Bsearch%5D%5Bregex%5D=false&"
+    "columns%5B5%5D%5Bdata%5D=5&columns%5B5%5D%5Bname%5D=%D7%9E%D7%A7%D7%95%D7%9D&columns%5B5%5D%5Bsearchable%5D=true&columns%5B5%5D%5Borderable%5D=true&columns%5B5%5D%5Bsearch%5D%5Bvalue%5D=&columns%5B5%5D%5Bsearch%5D%5Bregex%5D=false&"
+    "columns%5B6%5D%5Bdata%5D=6&columns%5B6%5D%5Bname%5D=%D7%AA%D7%95%D7%A6%D7%90%D7%941&columns%5B6%5D%5Bsearchable%5D=true&columns%5B6%5D%5Borderable%5D=true&columns%5B6%5D%5Bsearch%5D%5Bvalue%5D=&columns%5B6%5D%5Bsearch%5D%5Bregex%5D=false&"
+    "columns%5B7%5D%5Bdata%5D=7&columns%5B7%5D%5Bname%5D=%D7%AA%D7%95%D7%A6%D7%90%D7%942&columns%5B7%5D%5Bsearchable%5D=true&columns%5B7%5D%5Borderable%5D=true&columns%5B7%5D%5Bsearch%5D%5Bvalue%5D=&columns%5B7%5D%5Bsearch%5D%5Bregex%5D=false&"
+    "order%5B0%5D%5Bcolumn%5D=2&order%5B0%5D%5Bdir%5D=asc&"
+    "start=0&length={length}&"
+    "search%5Bvalue%5D=&search%5Bregex%5D=false&"
+    "wdtNonce={nonce}"
+)
+
+
+def _get_wdtable_page_state(page_url: str) -> Tuple[Dict[int, str], List[int]]:
+    """
+    Fetch page HTML once; return (nonces_by_table_id, table_ids).
+    Nonces come from hidden inputs wdtNonceFrontendServerSide_{table_id}; use per-table nonce when POSTing.
+    """
+    try:
+        r = requests.get(
+            page_url, timeout=15, headers={"User-Agent": "Mozilla/5.0 (Windows NT 10.0; Win64; x64) Chrome/120.0"}
+        )
+        r.raise_for_status()
+        r.encoding = "utf-8"
+        soup = BeautifulSoup(r.text, "lxml")
+        nonces_by_table: Dict[int, str] = {}
+        for inp in soup.find_all("input", {"type": "hidden"}):
+            name = inp.get("name") or ""
+            if "wdtNonceFrontendServerSide" in name or (name.startswith("wdtNonce") and "value" in inp.attrs):
+                val = (inp.get("value") or "").strip()
+                if val:
+                    if "_" in name:
+                        tid_str = name.split("_")[-1]
+                        if tid_str.isdigit():
+                            nonces_by_table[int(tid_str)] = val
+                    nonces_by_table.setdefault(0, val)
+        if not nonces_by_table:
+            for script in soup.find_all("script"):
+                if script.string and "wdtNonce" in script.string:
+                    m = re.search(r"wdtNonce['\"]?\s*[:=]\s*['\"]?([a-f0-9]+)", script.string)
+                    if m:
+                        nonces_by_table[0] = m.group(1)
+                        break
+        if not nonces_by_table:
+            m = re.search(r'name="wdtNonce[^"]*"\s+value="([a-f0-9]+)"', r.text)
+            if m:
+                nonces_by_table[0] = m.group(1)
+        ids = re.findall(r"get_wdtable[^&]*&[^&]*table_id=(\d+)", r.text)
+        if not ids:
+            ids = re.findall(r"table_id=(\d+)", r.text)
+        table_ids = list(dict.fromkeys(int(x) for x in ids if str(x).isdigit()))
+        return (nonces_by_table, table_ids)
+    except Exception as e:
+        print(f"    Failed to get page state: {e}", file=sys.stderr)
+        return ({}, [])
+
+
+def _get_wdtable_nonce(page_url: str) -> Optional[str]:
+    """Return a single nonce for backward compatibility; prefers first per-table nonce from page."""
+    nonces, _ = _get_wdtable_page_state(page_url)
+    return next(iter(nonces.values()), None) if nonces else None
+
+
+def _fetch_wdtable_ajax(table_id: int, nonce: str, referer: str, length: int = -1) -> Optional[str]:
+    """POST to get_wdtable with length=-1 to retrieve full table HTML. Returns response text or None."""
+    url = f"{AMUTA_AJAX_URL}?action=get_wdtable&table_id={table_id}"
+    payload = WDTABLE_PAYLOAD_TEMPLATE.format(length=length, nonce=nonce)
+    headers = {
+        "Content-Type": "application/x-www-form-urlencoded; charset=UTF-8",
+        "Accept": "text/html, application/json, */*",
+        "X-Requested-With": "XMLHttpRequest",
+        "Referer": referer,
+        "User-Agent": "Mozilla/5.0 (Windows NT 10.0; Win64; x64) Chrome/120.0",
+    }
+    try:
+        r = requests.post(url, data=payload, headers=headers, timeout=30)
+        r.raise_for_status()
+        r.encoding = "utf-8"
+        return r.text
+    except Exception as e:
+        print(f"    AJAX get_wdtable table_id={table_id} failed: {e}", file=sys.stderr)
+        return None
+
+
+def _parse_wdtable_response(text: str) -> Optional[pd.DataFrame]:
+    """Parse get_wdtable response (JSON or HTML) into a DataFrame."""
+    if not text or not text.strip():
+        return None
+    stripped = text.strip()
+    # Server may return JSON: {"draw":1,"recordsTotal":"...","recordsFiltered":"...","data":[[...],...]}
+    if stripped.startswith("{"):
+        try:
+            data = json.loads(text)
+            rows = data.get("data")
+            if not rows or not isinstance(rows, list):
+                return None
+            return pd.DataFrame(rows)
+        except Exception:
+            pass
+    # HTML path
+    return _parse_wdtable_html(text)
+
+
+def _parse_wdtable_html(html: str) -> Optional[pd.DataFrame]:
+    """Parse HTML fragment or full table from get_wdtable response into a DataFrame."""
+    if not html or not html.strip():
+        return None
+    soup = BeautifulSoup(html, "lxml")
+    table = soup.find("table")
+    if not table:
+        # Maybe the response is a fragment of tbody/tr
+        rows = soup.find_all("tr")
+        if not rows:
+            return None
+        data = []
+        for tr in rows:
+            cells = tr.find_all(["td", "th"])
+            if cells:
+                data.append([c.get_text(strip=True) for c in cells])
+        if not data:
+            return None
+        return pd.DataFrame(data[1:], columns=data[0] if data else None)
+    try:
+        dfs = pd.read_html(str(table), encoding="utf-8")
+        return dfs[0] if dfs else None
+    except Exception as e:
+        rows = table.find_all("tr")
+        if not rows:
+            return None
+        data = []
+        for tr in rows:
+            cells = tr.find_all(["td", "th"])
+            if cells:
+                data.append([c.get_text(strip=True) for c in cells])
+        if not data:
+            return None
+        return pd.DataFrame(data[1:], columns=data[0] if data else None)
+
+
+def _discover_table_ids_from_page(page_url: str) -> Optional[List[int]]:
+    """Parse page HTML for get_wdtable&table_id=N and return unique table IDs in order of appearance."""
+    try:
+        r = requests.get(page_url, timeout=15, headers={"User-Agent": "Mozilla/5.0 (Windows NT 10.0; Win64; x64) Chrome/120.0"})
+        r.raise_for_status()
+        r.encoding = "utf-8"
+        # Match get_wdtable AJAX URLs so we only get WD table IDs, in page order
+        ids = re.findall(r"get_wdtable[^&]*&[^&]*table_id=(\d+)", r.text)
+        if not ids:
+            ids = re.findall(r"table_id=(\d+)", r.text)
+        ids = list(dict.fromkeys(int(x) for x in ids if str(x).isdigit()))
+        return ids if ids else None
+    except Exception as e:
+        print(f"    Could not discover table IDs: {e}", file=sys.stderr)
+        return None
+
+
+def extract_tables_from_page_via_ajax(
+    page_url: str,
+    table_ids: Optional[List[int]] = None,
+) -> Tuple[Optional[pd.DataFrame], Optional[pd.DataFrame]]:
+    """
+    Fetch tables for any league page via admin-ajax get_wdtable with length=-1 (all rows).
+    Loads the page once for nonces and table_ids, then each table once. No Selenium, no pagination.
+    Returns (game_schedule_df, league_table_df). First table_id = schedule, second = standings.
+    """
+    nonces_by_table, discovered_ids = _get_wdtable_page_state(page_url)
+    if not nonces_by_table:
+        print("    Could not get wdtNonce.", file=sys.stderr)
+        return (None, None)
+
+    if table_ids is None:
+        match = re.search(r"page_id=(\d+)", page_url)
+        page_id = match.group(1) if match else None
+        table_ids = (AMUTA_PAGE_TABLE_IDS.get(page_id) if page_id else None) or discovered_ids
+        if not table_ids:
+            table_ids = DEFAULT_WDTABLE_IDS
+            print(f"    Using default table_ids for {page_url}", file=sys.stderr)
+
+    print(f"  Fetching tables via AJAX (length=-1, all rows) for {page_url}...")
+    schedule_df = None
+    league_df = None
+    for idx, table_id in enumerate(table_ids):
+        nonce = nonces_by_table.get(table_id) or nonces_by_table.get(0)
+        if not nonce:
+            continue
+        raw = _fetch_wdtable_ajax(table_id, nonce, referer=page_url, length=-1)
+        if not raw:
+            continue
+        df = _parse_wdtable_response(raw)
+        if df is not None and len(df) > 0:
+            if idx == 0 and len(df.columns) == len(WDTABLE_SCHEDULE_COLUMNS):
+                df.columns = WDTABLE_SCHEDULE_COLUMNS
+            elif idx == 1:
+                if len(df.columns) == len(WDTABLE_STANDINGS_COLUMNS):
+                    df.columns = WDTABLE_STANDINGS_COLUMNS
+                else:
+                    df.columns = [f"עמודה {i+1}" for i in range(len(df.columns))]
+            if idx == 0:
+                schedule_df = df
+                print(f"    Schedule table (id={table_id}): {len(df)} rows")
+            else:
+                league_df = df
+                print(f"    League table (id={table_id}): {len(df)} rows")
+    return (schedule_df, league_df)
 
 
 def extract_tables_from_url(url: str) -> Tuple[Optional[pd.DataFrame], Optional[pd.DataFrame]]:
     """
     Extract tables from a URL.
     Returns tuple of (game_schedule_df, league_table_df) or (None, None) if error.
-    Retries up to EXTRACT_TABLES_MAX_RETRIES times on failure (e.g. stale element).
+    For amuta-sport.org.il uses AJAX get_wdtable with length=-1 (all rows). No Selenium fallback.
     """
-    last_error = None
-    for attempt in range(EXTRACT_TABLES_MAX_RETRIES):
-        driver = None
-        try:
-            driver = get_selenium_driver()
-            if attempt > 0:
-                print(f"  Retry {attempt + 1}/{EXTRACT_TABLES_MAX_RETRIES}...")
-            print(f"  Loading page: {url}")
-            driver.get(url)
-
-            wait = WebDriverWait(driver, 15)
-            wait.until(EC.presence_of_element_located((By.TAG_NAME, "table")))
-
-            time.sleep(3)
-
-            table_wrappers = driver.find_elements(By.CSS_SELECTOR, "div.dataTables_wrapper")
-            valid_wrappers = []
-            for wrapper in table_wrappers:
-                try:
-                    table = wrapper.find_element(By.TAG_NAME, "table")
-                    pagination = wrapper.find_elements(By.CSS_SELECTOR, ".dataTables_paginate, .paginate_button")
-                    if table and pagination:
-                        valid_wrappers.append(wrapper)
-                except Exception:
-                    pass
-
-            table_wrappers = valid_wrappers
-
-            if not table_wrappers:
-                page_tables = driver.find_elements(By.TAG_NAME, "table")
-                for table in page_tables:
-                    try:
-                        parent = table.find_element(By.XPATH, "./..")
-                        if parent and parent.tag_name == "div":
-                            try:
-                                pagination = parent.find_elements(
-                                    By.CSS_SELECTOR, ".dataTables_paginate, .paginate_button"
-                                )
-                                if pagination:
-                                    table_wrappers.append(parent)
-                            except Exception:
-                                pass
-                    except Exception:
-                        pass
-
-            if len(table_wrappers) < 2:
-                print(f"    Warning: Found {len(table_wrappers)} table(s), expected 2")
-
-            game_schedule_df = None
-            league_table_df = None
-
-            if len(table_wrappers) >= 1:
-                game_schedule_df = extract_table_from_wrapper(driver, table_wrappers[0], 0, "game schedule")
-
-            if len(table_wrappers) >= 2:
-                league_table_df = extract_table_from_wrapper(driver, table_wrappers[1], 1, "league table")
-
-            if driver:
-                driver.quit()
-            return (game_schedule_df, league_table_df)
-
-        except Exception as e:
-            last_error = e
-            if driver:
-                try:
-                    driver.quit()
-                except Exception:
-                    pass
-            if attempt < EXTRACT_TABLES_MAX_RETRIES - 1:
-                print(f"  Error (will retry): {e}")
-                time.sleep(EXTRACT_TABLES_RETRY_DELAY_SEC)
-            else:
-                print(f"  Error extracting tables after {EXTRACT_TABLES_MAX_RETRIES} attempts: {e}", file=sys.stderr)
-                return (None, None)
+    if "amuta-sport.org.il" in url:
+        schedule_df, league_df = extract_tables_from_page_via_ajax(url)
+        if schedule_df is not None or league_df is not None:
+            return (schedule_df, league_df)
+        print("  AJAX extraction failed.", file=sys.stderr)
+    return (None, None)
 
 
 def display_tables_pandas(tables: List[pd.DataFrame]):
@@ -778,10 +977,34 @@ def load_tables_from_csv(
         if not quiet:
             print(msg)
     
+    def _ensure_hebrew_columns(df: pd.DataFrame, is_schedule: bool) -> pd.DataFrame:
+        """If CSV has numeric column names (0,1,2,...), rename to Hebrew. For 8-col schedule, always use correct names (fixes old CSVs with wrong יום/שעה/מקום alignment)."""
+        cols = list(df.columns)
+        if not cols:
+            return df
+        try:
+            numeric = all(str(c).lstrip("-").isdigit() for c in cols)
+        except Exception:
+            numeric = False
+        if is_schedule and len(cols) == len(WDTABLE_SCHEDULE_COLUMNS):
+            df = df.copy()
+            df.columns = WDTABLE_SCHEDULE_COLUMNS
+            return df
+        if not numeric:
+            return df
+        if not is_schedule and len(cols) == len(WDTABLE_STANDINGS_COLUMNS):
+            df = df.copy()
+            df.columns = WDTABLE_STANDINGS_COLUMNS
+        elif not is_schedule and len(cols) == 9:
+            df = df.copy()
+            df.columns = WDTABLE_STANDINGS_COLUMNS[:9] if len(WDTABLE_STANDINGS_COLUMNS) >= 9 else [f"עמודה {i+1}" for i in range(9)]
+        return df
+
     game_schedule_files = glob.glob(os.path.join(input_dir, "game_schedule_*.csv"))
     for filename in game_schedule_files:
         try:
             df = pd.read_csv(filename, encoding='utf-8-sig')
+            df = _ensure_hebrew_columns(df, is_schedule=True)
             basename = os.path.basename(filename)
             league_name = basename.replace("game_schedule_", "").replace(".csv", "")
             game_schedules[league_name] = df
@@ -794,6 +1017,7 @@ def load_tables_from_csv(
     for filename in league_table_files:
         try:
             df = pd.read_csv(filename, encoding='utf-8-sig')
+            df = _ensure_hebrew_columns(df, is_schedule=False)
             basename = os.path.basename(filename)
             league_name = basename.replace("league_table_", "").replace(".csv", "")
             league_tables[league_name] = df
@@ -827,6 +1051,52 @@ def load_tables_from_csv(
     return game_schedules, league_tables, current_week_games, next_week_games, failed_loads
 
 
+# Team name to match for "Mobileye C" upcoming games (Hebrew and Latin)
+MOBILEYE_C_NAMES = ("מובילאיי ג", "mobileye c")
+
+
+def _is_score_empty(val) -> bool:
+    """True if cell is empty or missing (no score)."""
+    if val is None or (isinstance(val, float) and pd.isna(val)):
+        return True
+    return str(val).strip() == ""
+
+
+def get_mobileye_c_upcoming(input_dir: str = ".", quiet: bool = True) -> str:
+    """Load game schedules from input_dir, return HTML fragment for Mobileye C games that have no score yet (not played)."""
+    game_schedules, _, _, _, _ = load_tables_from_csv(input_dir, quiet=quiet)
+    rows_list = []
+    team1_col = "קבוצה1"
+    team2_col = "קבוצה2"
+    res1_col = "תוצאה1"
+    res2_col = "תוצאה2"
+    for league_name, df in game_schedules.items():
+        if df is None or len(df) == 0:
+            continue
+        if team1_col not in df.columns or team2_col not in df.columns or res1_col not in df.columns or res2_col not in df.columns:
+            continue
+        for _, row in df.iterrows():
+            t1 = row.get(team1_col, "")
+            t2 = row.get(team2_col, "")
+            r1 = row.get(res1_col)
+            r2 = row.get(res2_col)
+            if _is_score_empty(r1) and _is_score_empty(r2):
+                team1_str = "" if pd.isna(t1) else str(t1).strip()
+                team2_str = "" if pd.isna(t2) else str(t2).strip()
+                if any(
+                    name in team1_str or name in team2_str
+                    for name in MOBILEYE_C_NAMES
+                ):
+                    row_copy = row.to_dict()
+                    if "ליגה" not in df.columns and "ליגה" not in row_copy:
+                        row_copy["ליגה"] = league_name
+                    rows_list.append(row_copy)
+    if not rows_list:
+        return "<p>אין משחקים של מובילאיי ג שטרם שוחקו.</p>"
+    df_out = pd.DataFrame(rows_list)
+    return df_out
+
+
 def reload_failed_leagues(
     links: Dict[str, str],
     failed_names: List[str],
@@ -850,18 +1120,39 @@ def reload_failed_leagues(
 
 
 def _normalize_cell_for_diff_key(val) -> str:
-    """Normalize a cell value for row-key comparison so 0 and 0.0, 20 and 20.0, numpy.int64 match."""
-    if pd.isna(val) or val == "":
+    """Normalize a cell value for row-key comparison so 0 and 0.0, dates, numpy types match."""
+    if pd.isna(val):
         return ""
-    # Try numeric path first (handles int, float, numpy.int64, numpy.float64, and numeric strings)
+    # numpy scalar -> Python native for consistent string conversion
+    try:
+        if hasattr(val, "item"):
+            val = val.item()
+    except Exception:
+        pass
+    s = str(val).strip()
+    if s == "" or s.lower() == "nan":
+        return ""
+    # Numeric: canonical form so 0, 0.0, numpy.int64(0) all become "0"
     try:
         f = float(val)
+        if f != f:  # NaN
+            return ""
         if f == int(f):
             return str(int(f))
         return str(f)
     except (ValueError, TypeError):
         pass
-    return str(val).strip()
+    # Date-like: normalize DD/MM/YYYY or D/M/YYYY to same form for comparison
+    if re.match(r"^\d{1,2}/\d{1,2}/\d{2,4}$", s):
+        parts = s.split("/")
+        try:
+            d, m, y = int(parts[0]), int(parts[1]), int(parts[2])
+            if y < 100:
+                y += 2000 if y < 50 else 1900
+            return f"{d:02d}/{m:02d}/{y:04d}"
+        except (ValueError, IndexError):
+            pass
+    return s
 
 
 def _diff_two_dfs(new_df: pd.DataFrame, old_df: Optional[pd.DataFrame]) -> Tuple[pd.DataFrame, pd.DataFrame]:
