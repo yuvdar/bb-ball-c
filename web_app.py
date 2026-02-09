@@ -14,8 +14,9 @@ from datetime import datetime
 # Ensure we can import scrape_tables (same package)
 sys.path.insert(0, os.path.dirname(os.path.abspath(__file__)))
 
+import html as html_module
 import json
-from flask import Flask, jsonify, Response
+from flask import Flask, jsonify, Response, request
 import pandas as pd
 
 from scrape_tables import (
@@ -23,7 +24,8 @@ from scrape_tables import (
     extract_current_week_games,
     extract_next_week_games,
     extract_tables_from_url,
-    get_mobileye_c_upcoming,
+    get_team_upcoming_games,
+    get_teams_in_dereg_b,
     load_tables_from_csv,
     process_league_links,
     save_tables_to_csv,
@@ -244,10 +246,37 @@ def get_league_tables_html():
 def get_mobileye_c_upcoming_html():
     """Load game schedules, return HTML for Mobileye C games that have no score yet (not played)."""
     out = get_output_dir()
-    df_out = get_mobileye_c_upcoming(out, quiet=True)
-    if df_out is None:
+    df_out = get_team_upcoming_games(out, "מובילאיי ג", quiet=True)
+    if df_out is None or len(df_out) == 0:
         return "<p>אין משחקים של מובילאיי ג שטרם שוחקו.</p>"
     return tables_to_html_fragment([df_out], ["מובילאיי ג – משחקים שטרם שוחקו"])
+
+
+def get_team_upcoming_page_content(selected_team: str | None) -> str:
+    """Build HTML for team-upcoming page: dropdown of דרג ב teams and table of remaining games for selected team."""
+    out = get_output_dir()
+    teams = get_teams_in_dereg_b(out, quiet=True)
+    if not teams:
+        return "<p>לא נמצאה תכנית דרג ב. שמור קבצי CSV מליגת דרג ב.</p>"
+    options_html = "".join(
+        f'<option value="{html_module.escape(t)}"{" selected" if t == selected_team else ""}>{html_module.escape(t)}</option>'
+        for t in teams
+    )
+    form = (
+        '<form method="get" action="/team-upcoming" class="team-select-form">'
+        '<label for="team">בחר קבוצה (דרג ב׳):</label> '
+        '<select id="team" name="team" onchange="this.form.submit()">'
+        '<option value="">-- בחר קבוצה --</option>'
+        + options_html
+        + "</select></form>"
+    )
+    if not selected_team:
+        return form + "<p>בחר קבוצה מהרשימה כדי לראות משחקים שטרם שוחקו.</p>"
+    df = get_team_upcoming_games(out, selected_team, quiet=True)
+    if df is None or len(df) == 0:
+        return form + f"<p>אין משחקים שטרם שוחקו עבור {html_module.escape(selected_team)}.</p>"
+    table_html = tables_to_html_fragment([df], [f"{selected_team} – משחקים שטרם שוחקו"])
+    return form + table_html
 
 
 def refresh_diffs():
@@ -362,7 +391,8 @@ h1 {{ color: #333; border-bottom: 2px solid #333; padding-bottom: 8px; }}
 <p>
   <a href="/game-schedules" class="nav-link">תכנית משחקים (כל הליגות)</a> &nbsp;|&nbsp;
   <a href="/league-tables" class="nav-link">דרוג ליגות</a> &nbsp;|&nbsp;
-  <a href="/mobileye-c-upcoming" class="nav-link">מובילאיי ג – משחקים שטרם שוחקו</a>
+  <a href="/mobileye-c-upcoming" class="nav-link">מובילאיי ג – משחקים שטרם שוחקו</a> &nbsp;|&nbsp;
+  <a href="/team-upcoming" class="nav-link">משחקים שטרם שוחקו לפי קבוצה (דרג ב׳)</a>
 </p>
 
 <div class="section">
@@ -567,6 +597,19 @@ def mobileye_c_upcoming_page():
     except Exception as e:
         content = f"<p>שגיאה: {e}</p>"
     return _tables_page("מובילאיי ג – משחקים שטרם שוחקו", content)
+
+
+@app.route("/team-upcoming")
+def team_upcoming_page():
+    """Page with dropdown of דרג ב teams; shows remaining (unplayed) games for selected team."""
+    try:
+        selected_team = request.args.get("team") or None
+        if selected_team is not None:
+            selected_team = selected_team.strip() or None
+        content = get_team_upcoming_page_content(selected_team)
+    except Exception as e:
+        content = f"<p>שגיאה: {e}</p>"
+    return _tables_page("משחקים שטרם שוחקו לפי קבוצה (דרג ב׳)", content)
 
 
 @app.route("/api/diffs-state")

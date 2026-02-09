@@ -904,7 +904,9 @@ def extract_games_for_week_range(
         sort_columns.append(venue_col)
     if time_col in combined_df.columns:
         sort_columns.append("_parsed_time")
+    combined_df = combined_df.drop_duplicates(subset=sort_columns)
     combined_df = combined_df.sort_values(by=sort_columns, na_position="last")
+    combined_df = combined_df.reset_index(drop=True)
     combined_df = combined_df.drop(columns=["_parsed_date", "_parsed_time"], errors="ignore")
     return combined_df
 
@@ -1062,39 +1064,54 @@ def _is_score_empty(val) -> bool:
     return str(val).strip() == ""
 
 
-def get_mobileye_c_upcoming(input_dir: str = ".", quiet: bool = True) -> str:
-    """Load game schedules from input_dir, return HTML fragment for Mobileye C games that have no score yet (not played)."""
+DEREG_B_KEY = "כדורסל_דרג_ב׳"
+
+
+def _get_dereg_b_schedule(game_schedules: Dict[str, pd.DataFrame]) -> Tuple[Optional[str], Optional[pd.DataFrame]]:
+    """Return (league_key, schedule_df) for דרג ב, or (None, None) if not found."""
+    df = game_schedules.get(DEREG_B_KEY)
+    if df is None or len(df) == 0:
+        return (None, None)
+    return (DEREG_B_KEY, df)
+
+
+def get_teams_in_dereg_b(input_dir: str = ".", quiet: bool = True) -> List[str]:
+    """Load דרג ב schedule from CSV and return sorted list of unique team names (from קבוצה1 and קבוצה2)."""
     game_schedules, _, _, _, _ = load_tables_from_csv(input_dir, quiet=quiet)
-    rows_list = []
+    _, df = _get_dereg_b_schedule(game_schedules)
+    if df is None or len(df) == 0:
+        return []
+    team1_col = "קבוצה1"
+    team2_col = "קבוצה2"
+    if team1_col not in df.columns or team2_col not in df.columns:
+        return []
+    teams = set(df[team1_col].dropna().values.tolist()) | set(df[team2_col].dropna().values.    tolist())
+    return sorted(teams)
+
+
+def get_team_upcoming_games(
+    input_dir: str, team_name: str, quiet: bool = True
+) -> Optional[pd.DataFrame]:
+    """Load דרג ב schedule and return DataFrame of remaining (unplayed) games for the given team."""
+    if not team_name or not str(team_name).strip():
+        return None
+    game_schedules, _, _, _, _ = load_tables_from_csv(input_dir, quiet=quiet)
+    _, df = _get_dereg_b_schedule(game_schedules)
+    if df is None or len(df) == 0:
+        return None
     team1_col = "קבוצה1"
     team2_col = "קבוצה2"
     res1_col = "תוצאה1"
     res2_col = "תוצאה2"
-    for league_name, df in game_schedules.items():
-        if df is None or len(df) == 0:
-            continue
-        if team1_col not in df.columns or team2_col not in df.columns or res1_col not in df.columns or res2_col not in df.columns:
-            continue
-        for _, row in df.iterrows():
-            t1 = row.get(team1_col, "")
-            t2 = row.get(team2_col, "")
-            r1 = row.get(res1_col)
-            r2 = row.get(res2_col)
-            if _is_score_empty(r1) and _is_score_empty(r2):
-                team1_str = "" if pd.isna(t1) else str(t1).strip()
-                team2_str = "" if pd.isna(t2) else str(t2).strip()
-                if any(
-                    name in team1_str or name in team2_str
-                    for name in MOBILEYE_C_NAMES
-                ):
-                    row_copy = row.to_dict()
-                    if "ליגה" not in df.columns and "ליגה" not in row_copy:
-                        row_copy["ליגה"] = league_name
-                    rows_list.append(row_copy)
-    if not rows_list:
-        return "<p>אין משחקים של מובילאיי ג שטרם שוחקו.</p>"
-    df_out = pd.DataFrame(rows_list)
-    return df_out
+    if any(c not in df.columns for c in (team1_col, team2_col, res1_col, res2_col)):
+        return None
+    team_str = str(team_name).strip()
+    mask = (
+        ((df[team1_col].astype(str).str.strip() == team_str) | (df[team2_col].astype(str).str.strip() == team_str))
+        & df[res1_col].apply(_is_score_empty)
+        & df[res2_col].apply(_is_score_empty)
+    )
+    return df.loc[mask].reset_index(drop=True)
 
 
 def reload_failed_leagues(
